@@ -33,6 +33,11 @@
 //     trips after a genuinely choppy stretch; on all three dev windows it
 //     never fires, so it costs nothing there and bounds the bleed on a
 //     trendless race day.
+//   * BAD BARS — a live-race bar whose close is missing, malformed or
+//     zero is skipped outright: it is never recorded and never traded
+//     on, so one corrupt bar can neither crash the bot (state.close()
+//     would throw inside BigInt()) nor trigger a spurious trade. The
+//     dev window has no bad bars, so this changes nothing there.
 //   * Long only, one position, full size, no leverage, no shorts.
 //   * All arithmetic is exact BigInt on the integer prices the protocol
 //     sends, so two runs on the same bars produce byte-identical replies.
@@ -64,8 +69,19 @@ const MAX_SLIPPAGE_BPS = 300;
 // capital (400 bps = 4%).
 const LOSS_BRAKE_BPS = 400n;
 
-// Every CBBTC close seen so far, as integer price units (price_scale 5).
+// Every validated CBBTC close seen so far, as integer price units
+// (price_scale 5). Only closes that pass validation are recorded: a
+// malformed or zero close is never pushed, so the 25-bar return can
+// never divide by a bad price.
 const closes: bigint[] = [];
+// Last close that passed validation, as integer price units. Kept in the
+// bot instead of trusting state.close() on every batch: a live-race bar
+// with a malformed close (empty or non-numeric `c`) would make
+// state.close() throw inside BigInt() and kill the bot mid-race, and a
+// zero close would break the return division below. A bad bar is skipped
+// entirely — no history entry, no order — and the previous good close
+// stays in force until a valid bar replaces it.
+let lastGoodClose: bigint | null = null;
 // Highest close since the current position opened; null while flat.
 let trailHigh: bigint | null = null;
 // Client id of an order sent last batch and not yet answered in fills.
@@ -75,6 +91,16 @@ let pendingSell: string | null = null;
 // full size), so a completed round trip's realised PnL is the cash after
 // its sell fill minus this. Null while flat with no buy outstanding.
 let cashBeforeBuy: bigint | null = null;
+// Order construction, factored out so the two decision sites below stay
+// one-liners and the slippage / client-id shape is set in exactly one
+// place. Both helpers are pure construction — no strategy change.
+function buyOrder(id: string, notional: bigint): OrderInput {
+  return { side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id };
+}
+function sellOrder(id: string, qty: bigint): OrderInput {
+  return { side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id };
+}
+
 // Total realised PnL of completed round trips, in quote units.
 let realised: bigint = 0n;
 
@@ -101,16 +127,28 @@ await runBars({
       }
     }
 
-    const close = state.close(SYMBOL);
+    // Validate this batch's fresh CBBTC bar before trusting any price
+    // from it: the raw close must be a non-empty string of digits parsing
+    // to a positive integer. A malformed or zero close is never recorded
+    // and never traded on — the batch is skipped outright (fills above
+    // have already settled, so no pending order is left hanging). The dev
+    // window has no bad bars, so this changes nothing there; it keeps a
+    // corrupt live-race bar from crashing the bot or triggering a spurious
+    // trade. Record the close only when this batch actually carries a
+    // fresh CBBTC bar: a minute the recorder missed has no bar, and
+    // reusing the previous close as a new observation would fake a flat
+    // minute and stretch the 25-bar return window.
+    const freshBar = batch.bars.find((b) => b.symbol === SYMBOL);
+    if (freshBar !== undefined) {
+      const raw = freshBar.c;
+      if (typeof raw !== 'string' || !/^[0-9]+$/.test(raw)) return [];
+      const parsed = BigInt(raw);
+      if (parsed <= 0n) return [];
+      lastGoodClose = parsed;
+      closes.push(parsed);
+    }
+    const close = lastGoodClose;
     if (close === null) return [];
-    // Record the close only when this batch actually carries a fresh
-    // CBBTC bar: a minute the recorder missed has no bar, and reusing the
-    // previous close as a new observation would fake a flat minute and
-    // stretch the 25-bar return window. The dev window has no gaps, so
-    // this changes nothing there; it keeps the return honest on a race
-    // window that does.
-    const fresh = batch.bars.some((b) => b.symbol === SYMBOL);
-    if (fresh) closes.push(close);
 
     // Warm-up batches build history but take no orders (the harness would
     // reject them with reason "warmup" anyway).
@@ -130,7 +168,7 @@ await runBars({
       if (close * BPS < trailHigh * (BPS - TRAIL_BPS)) {
         const id = `sell-${batch.seq}`;
         pendingSell = id;
-        return [{ side: 'sell', symbol: SYMBOL, qty: held, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
+        return [sellOrder(id, held)];
       }
       return [];
     }
@@ -150,7 +188,7 @@ await runBars({
       const id = `buy-${batch.seq}`;
       pendingBuy = id;
       cashBeforeBuy = state.cash;
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
+      return [buyOrder(id, state.cash)];
     }
     return [];
   },
